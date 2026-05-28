@@ -1,0 +1,23 @@
+# Directories
+.vs
+.vscode
+.claude
+.idea
+.junie
+.venv
+out
+enc_temp_folder
+node_modules
+build
+cmake-build-*
+
+# Files
+*.user
+
+## Ignore Visual Studio solution/project files
+*.sln
+*.vcxproj*
+
+*.pyc
+*.lib
+*.log
