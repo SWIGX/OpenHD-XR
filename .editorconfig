@@ -1,0 +1,32 @@
+# EditorConfig is awesome: https://editorconfig.org
+
+# top-most EditorConfig file
+root = true
+
+# Universal settings for all files
+[*]
+end_of_line = lf
+indent_size = 2
+tab_width = 2
+insert_final_newline = true
+trim_trailing_whitespace = true
+charset = utf-8
+max_line_length = 80
+
+# Settings for common code, markup, and data files
+[**.{js,mjs,cjs,jsx,ts,tsx,json,yml,yaml,html,css,scss,less}]
+indent_style = space
+ij_javascript_spaces_within_imports = true
+ij_typescript_spaces_within_imports = true
+ij_javascript_spaces_within_object_literal_braces = true
+ij_typescript_spaces_within_object_literal_braces = true
+
+
+# Specific settings for Markdown files
+[**.md]
+indent_style = space
+indent_size = 2
+trim_trailing_whitespace = false # Allow trailing whitespace for hard line breaks
+
+[*.{cmd,bat}]
+end_of_line = crlf
