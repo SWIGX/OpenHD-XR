@@ -60,74 +60,17 @@ over thorough testing and exhaustive design validation. Notable gaps:
   subset is exposed through the TOML config file or CLI. The rest are
   reachable only by editing the defaults.
 
-## Top-level module layout
+## Modules
 
-```mermaid
-flowchart LR
-    main["main.cc"] --> app
-    subgraph app["src/app"]
-        cli["cli"]
-        config["config"]
-        gargoyle["Gargoyle"]
-        render_loop["run_render_loop"]
-    end
-    subgraph base["src/base"]
-        primitives["log, clock, check,<br/>SpscRing, BlockingSpscQueue,<br/>CacheIsolatedAtomic,<br/>NoexceptSink, AccessUnitBuffer pool"]
-    end
-    subgraph net["src/net"]
-        udp["UdpReceiver<H>"]
-        rtp["rtp_header"]
-        socket["udp_socket"]
-    end
-    subgraph video["src/video"]
-        pipeline["VideoPipeline<D,Depay>"]
-        h264["h264::Depayloader"]
-        h265["h265::Depayloader<br/>(stub)"]
-        decoder["FfmpegDecoder"]
-    end
-    subgraph render["src/render"]
-        renderer_concept["Renderer concept"]
-        xr["XrRenderer"]
-        flat["FlatRenderer"]
-        interop["VideoTexture interop"]
-        ga["ga_geometry"]
-    end
-    subgraph hud["src/hud"]
-        hud_renderer["HudRenderer"]
-        canvas["Canvas"]
-        panels["MetricsPanel, ..."]
-    end
-    subgraph metrics["src/metrics"]
-        scheduler["Scheduler thread"]
-        engine["MetricsEngine"]
-        ui_buf["UIMetricsBuffer<br/>(triple-buffered)"]
-    end
-    subgraph audio["src/audio (stub)"]
-        audio_pipeline["AudioPipeline"]
-    end
+Source is grouped by data-path role: one directory per role, each a
+static library (or, for `metrics` and `audio`, header-only). The
+dependency graph is shallow and acyclic, with `base` at the bottom.
 
-    gargoyle --> video
-    gargoyle --> net
-    gargoyle --> render
-    gargoyle --> metrics
-    render_loop --> render
-    render_loop --> hud
-    render --> hud
-    render --> interop
-    render --> ga
-    video --> net
-    metrics --> hud
-    metrics --> video
-    metrics --> net
-    metrics --> render
-    app --> base
-    net --> base
-    video --> base
-    render --> base
-    hud --> base
-    metrics --> base
-    audio --> base
-```
+Most directories are covered elsewhere: `net`, `rtp`, and `video` in
+[video_pipeline.md](video_pipeline.md), `render` and `hud` in their own
+files, `metrics` in [metrics.md](metrics.md), and `audio` under "Audio
+pipeline" below. The two packages with no dedicated document, `base` and
+`app`, are described here.
 
 ### `src/base`
 
@@ -228,14 +171,10 @@ as C++20 concepts, and concrete types satisfy them at compile time. Stages
 that produce values for the next stage hold their downstream as a
 value-typed sink (a small callable). Calls through the stack inline.
 
-The recurring sink concept lives in [base/sink_concept.h](../../src/base/sink_concept.h):
-
-```cpp
-template <class T, class Arg>
-concept NoexceptSink = std::is_nothrow_invocable_r_v<void, T&, Arg>;
-```
-
-Each layer wraps it in a named alias:
+The recurring building block is a single concept,
+`base::NoexceptSink<T, Arg>` ([base/sink_concept.h](../../src/base/sink_concept.h)):
+a type is a sink for `Arg` if it is nothing-throwing-invocable with that
+argument and returns void. Each layer wraps it in a named alias:
 
 | Concept             | Header                       | Carries              |
 |---------------------|------------------------------|----------------------|
@@ -309,37 +248,20 @@ SPSC queues from `src/base/`:
 
 ### Always take the latest
 
-A fundamental property: at every queue boundary, the consumer reads the
-*newest* available value and lets older ones drop. This applies to:
-
-- The decoder slot pool. The renderer drains the ready ring all the way
-  to the newest slot; older slots are released back to the pool and
-  counted as overwrites.
-- `MetricsPanelModel::acquire_latest()` returns a pointer to the latest
-  published buffer; older buffers become scratch space for the next
-  publisher write.
-- `UdpReceiver` itself does not buffer; the depayloader handles each
-  datagram inline before the next `recvfrom` call returns.
-
-FPV (first-person view) cannot tolerate stale frames. A one-second-old
-frame is wrong; dropping it is correct.
+A property of all the queues above: the consumer reads the *newest*
+available value and lets older ones drop, rather than draining in order.
+FPV (first-person view) cannot tolerate stale frames; a one-second-old
+frame is wrong, so dropping it is correct. [video_pipeline.md](video_pipeline.md)
+covers how this is enforced on the decoded-frame path.
 
 ### Render thread isolation
 
-The render loop is currently driven from the main thread for simplicity,
-but it does no domain work, holds no shared mutable state, and never blocks
-on anything other than `xrWaitFrame` / SDL events. Moving the loop onto its
-own thread is intended to be a localized change:
-
-- `app/gargoyle.cc` spawns a `std::jthread` that calls `run_render_loop`
-  instead of calling it directly.
-- The MAVLink UDP receiver and the metrics scheduler already run on
-  background threads, so the main thread becomes a coordinator only.
-
-The render thread already owns the GL context exclusively and consumes
-frames through `pipeline.take_latest_frame()`. No code outside the
-renderer touches GL state. The hand-off into the renderer is structured
-to make this move possible without rewiring subsystems.
+The render loop runs on the main thread today but does no domain work and
+holds no shared mutable state: the renderer owns the GL context
+exclusively, pulls frames through `take_latest_frame()`, and reaches every
+other subsystem only through the SPSC boundaries above. Moving it onto its
+own `std::jthread` is therefore a localized change; [render.md](render.md)
+covers the renderer-side detail.
 
 ## Configuration
 
@@ -375,8 +297,15 @@ classDiagram
         +video::Codec video_codec
         +uint16_t video_port
         +uint16_t mavlink_port
+        +bool metrics_log_enabled
+        +bool metrics_panel_enabled
         +ms metrics_log_latency_window
         +ms metrics_panel_latency_window
+        +ms metrics_drain_interval
+        +ms metrics_log_interval
+        +ms metrics_panel_interval
+        +ms metrics_panel_rate_interval
+        +bool mavlink_visible
         +hud::PanelConfig metrics_layout
         +hud::PanelConfig video_layout
     }
@@ -406,7 +335,8 @@ section layout:
 | `[app]`          | `flatmode`                                                                                                                    | Renderer choice (`XrRenderer` vs `FlatRenderer`).                                 |
 | `[video]`        | `port`, `codec`                                                                                                               | UDP video port and codec (`h264` / `h265`; the latter is rejected at startup).    |
 | `[mavlink]`      | `port`                                                                                                                        | UDP port for the MAVLink receiver.                                                |
-| `[metrics]`      | `panel_latency_window_ms`, `log_latency_window_ms`                                                                            | Sample windows for the HUD panel and the per-second log line.                     |
+| `[metrics]`      | `log_enabled`, `panel_enabled`, `panel_latency_window_ms`, `log_latency_window_ms` (default file); `drain_interval_ms`, `log_interval_ms`, `panel_interval_ms`, `panel_rate_interval_ms` (optional, parsed if present) | Whether the per-second log line and the HUD panel are produced, their sample windows, and the scheduler cadences. |
+| `[hud]`          | `mavlink_visible`                                                                                                            | Visibility of the (not yet implemented) MAVLink overlay.                          |
 | `[video.xr]`     | `visible`, `placement`, `layer_type`, `scale`, `depth`, `x_offset`, `y_offset`, `pitch`, `yaw`, `roll`, `radius`, `source_horizontal_fov_deg`, `source_vertical_fov_deg`, `padded_sphere_color` | Video composition-layer placement and shape in XR. |
 | `[hud.metrics]`  | Same panel fields as above, minus the source-FOV / padded-sphere-color pair (HUD layers never use equirect).                  | Metrics HUD panel placement and shape in XR.                                      |
 
@@ -414,58 +344,32 @@ The CLI flags `--flatmode`, `--quit-after SECS`, `--video-codec h264|h265`,
 `--force-config`, and `--help` are documented in `cli.h` and override
 the corresponding TOML values where they apply.
 
+`quit_after_sec` is the one `AppConfig` field with no TOML key; it is
+set only by the `--quit-after` CLI flag.
+
 ### Cleanup needed
 
-The section structure has accumulated some inconsistencies that are
-worth straightening out before the configurable surface grows:
+The section structure has one inconsistency worth straightening out
+before the configurable surface grows: the video panel layout lives
+under `[video.xr]`, but the metrics panel layout lives under
+`[hud.metrics]`. Both are HUD panels in the same sense (they share
+`PanelConfig`), so both would sit more naturally under a single
+`[hud.<name>]` tree (e.g. `[hud.video]` and `[hud.metrics]`), with the
+`[video]` section reserved for transport and codec concerns.
 
-- **Inconsistent panel paths.** The video panel layout lives under
-  `[video.xr]`, but the metrics panel layout lives under
-  `[hud.metrics]`. Both are HUD panels in the same sense (they share
-  `PanelConfig`); they should probably both live under a single
-  `[hud.<name>]` tree (e.g. `[hud.video]` and `[hud.metrics]`), with
-  the `[video]` section reserved for transport / codec concerns.
-- **`[app]` is the catch-all.** It currently holds only `flatmode`,
-  while transport / mavlink / metrics live in their own sections. As
-  more app-level options accumulate (CLI overrides currently bypass
-  the TOML for `quit_after_sec`, log toggles, etc.) the `[app]`
-  section is the natural place for them.
-- **Legacy alias.** `[app] windowed` is still accepted as a legacy
-  alias for `[app] flatmode` ([config.cc](../../src/app/config.cc:259)).
-  Once nothing in the wild relies on it, drop the alias.
+### Tuning constants (not configuration)
 
-### Designed-in but not surfaced yet
-
-The `AppConfig` struct and the runtime already honor several settings
-that the TOML parser does not yet read. Wiring them up is purely a
-parser change in [config.cc](../../src/app/config.cc); the runtime
-side is in place.
-
-- **`[metrics] log_enabled`** (new, requested). The scheduler already
-  has a `ScheduleConfig::log_enabled` flag that gates the per-second
-  `SnapshotLogger::publish` line, but `Gargoyle::run_with_renderer`
-  hardcodes it to `true`. Surfacing it as a TOML key is the simplest
-  way to silence the snapshot log without raising the global spdlog
-  level.
-- **`[metrics] panel_enabled`.** Same shape: the metrics HUD panel
-  publication is currently hardcoded on. A TOML key would let the
-  HUD be disabled for low-overhead runs.
-- **`[metrics]` other intervals.** `drain_interval`, `log_interval`,
-  `metrics_panel_interval`, `metrics_panel_rate_interval` are all
-  hardcoded defaults inside `ScheduleConfig`. Adding TOML keys for
-  them is mechanical.
-- **MAVLink panel visibility.** `hud::HudConfig::mavlink_visible` is
-  toggled by the `T` key in flatmode but is not read from TOML.
-
-Other knobs that are wired in code but not exposed:
+A few sizing constants are deliberately compile-time rather than
+configurable, since they trade memory for headroom and are not things
+an operator should tune:
 
 - Decoder pump queue capacity (64), decoded-frame slot count (8), and
-  access-unit pool size (96) are compile-time constants in
+  access-unit pool size (96) in
   [ffmpeg_decoder.cc](../../src/video/decoder/ffmpeg_decoder.cc) and
   [access_unit_buffer.h](../../src/video/access_unit_buffer.h).
-- Frame-trace sample channel capacity (512) is in
+- Frame-trace sample channel capacity (512) in
   [metrics/constants.h](../../src/metrics/constants.h).
-- Frame-latency aggregator window capacity (1024 samples) is in
+- Frame-latency aggregator window capacity (1024 samples) in
   [metrics/domain/video.h](../../src/metrics/domain/video.h).
 
 ## Audio pipeline
@@ -576,30 +480,29 @@ verification section below.
 
 ### OpenHD-specific behavior to confirm
 
-The items below were carried over from earlier design notes. They were
-not derived from this codebase or from runtime observation, so they
-should be verified against the live OpenHD ground station and / or
-the OpenHD source repository before implementation commits to them.
+The points below came out of an early AI-driven investigation of OpenHD,
+not from this codebase or from runtime observation. They are recorded
+here because they would shape the parser design, but each should be
+verified against the live OpenHD ground station and/or the OpenHD source
+before any code relies on it.
 
-- **Multiple sysids on the same UDP port.** Earlier notes claim
-  OpenHD multiplexes sysid 1 (flight controller), 100 (OpenHD ground
-  unit) and 101 (OpenHD air unit) into the same MAVLink stream, with
-  the parser routing messages to per-source sub-structs.
-- **Aggregated datagrams.** Earlier notes claim one UDP datagram may
-  carry several MAVLink frames back to back (OpenHD packs up to
-  ~1024 bytes per datagram). If true, the parser must loop over every
-  byte of the datagram, not assume one frame per packet.
-- **OpenHD dialect messages.** Earlier notes reference an
-  `OPENHD_STATS_*` family (wifibroadcast link stats, video FEC stats,
-  camera status, version) that lives only in the OpenHD MAVLink fork.
-  If they exist as described and we want to surface them, the
-  vendored MAVLink should be the OpenHD fork
-  (`github.com/OpenHD/mavlink`) rather than upstream
+- **Multiple sysids on the same UDP port.** OpenHD reportedly multiplexes
+  sysid 1 (flight controller), 100 (OpenHD ground unit) and 101 (OpenHD
+  air unit) into the same MAVLink stream, with the parser routing
+  messages to per-source sub-structs.
+- **Aggregated datagrams.** One UDP datagram may reportedly carry several
+  MAVLink frames back to back (OpenHD packs up to ~1024 bytes per
+  datagram). If so, the parser must loop over every byte of the
+  datagram rather than assume one frame per packet.
+- **OpenHD dialect messages.** There is reportedly an `OPENHD_STATS_*`
+  family (wifibroadcast link stats, video FEC stats, camera status,
+  version) that lives only in the OpenHD MAVLink fork. If it exists as
+  described and we want to surface it, the vendored MAVLink should be
+  the OpenHD fork (`github.com/OpenHD/mavlink`) rather than upstream
   `mavlink/c_library_v2`.
 
-Each of these would meaningfully change the parser design, so a short
-pass against `qopenhd` / the OpenHD ground unit's traffic and the
-OpenHD MAVLink XML is the right first step before writing any code.
+A short pass against the OpenHD ground unit's traffic and the OpenHD
+MAVLink definitions is the right first step before writing any code.
 
 ## Reading order
 

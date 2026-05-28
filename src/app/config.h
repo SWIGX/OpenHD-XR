@@ -32,35 +32,32 @@ namespace defaults {
 inline constexpr hud::PanelConfig kVideoLayout{
     .visible = true,
     .placement = hud::HudPlacement::WorldLocked,
-    .scale = 1.5f,
-    .depth = 3.0f,
+    .scale = 1.0f,
+    .depth = 8.0f,
     .x_offset = 0.0f,
     .y_offset = 0.0f,
     .pitch = 0.0f,
     .yaw = 0.0f,
     .roll = 0.0f,
-    .radius = 2.0f,
+    .radius = 10.0f,
     .source_horizontal_fov_deg = 90.0f,
     .source_vertical_fov_deg = 0.0f,
-    .layer_type = hud::PanelLayerType::Auto,
-    .padded_sphere_color = {0.0f, 0.0f, 0.0f, 0.0f},
+    .layer_type = hud::PanelLayerType::Equirect,
+    .padded_sphere_color = {200.0f, 100.0f, 0.0f, 0.0f},
 };
 
 inline constexpr hud::PanelConfig kMetricsLayout{
     .visible = true,
     .placement = hud::HudPlacement::HeadLocked,
-    .scale = 1.0f,
-    .depth = 1.0f,
+    .scale = 0.8f,
+    .depth = 0.8f,
     .x_offset = 0.0f,
-    .y_offset = -0.45f,
-    .pitch = -20.0f,
+    .y_offset = -0.35f,
+    .pitch = -15.0f,
     .yaw = 0.0f,
     .roll = 0.0f,
     .radius = 0.0f,
-    .source_horizontal_fov_deg = 0.0f,
-    .source_vertical_fov_deg = 0.0f,
-    .layer_type = hud::PanelLayerType::Auto,
-    .padded_sphere_color = {0.0f, 0.0f, 0.0f, 0.0f},
+    .layer_type = hud::PanelLayerType::Cylinder,
 };
 
 }  // namespace defaults
@@ -72,8 +69,21 @@ struct AppConfig {
 
   std::uint16_t video_port = 5600;
   std::uint16_t mavlink_port = 14550;
+
+  // Metrics scheduler settings (mapped onto metrics::ScheduleConfig in
+  // Gargoyle::run_with_renderer). Defaults mirror ScheduleConfig's own
+  // defaults so an absent [metrics] section behaves identically.
+  bool metrics_log_enabled = true;
+  bool metrics_panel_enabled = true;
   std::chrono::milliseconds metrics_log_latency_window{std::chrono::seconds{5}};
   std::chrono::milliseconds metrics_panel_latency_window{250};
+  std::chrono::milliseconds metrics_drain_interval{8};
+  std::chrono::milliseconds metrics_log_interval{std::chrono::seconds{1}};
+  std::chrono::milliseconds metrics_panel_interval{8};
+  std::chrono::milliseconds metrics_panel_rate_interval{500};
+
+  // Visibility of the (not yet implemented) MAVLink HUD overlay.
+  bool mavlink_visible = false;
 
   hud::PanelConfig metrics_layout = defaults::kMetricsLayout;
   hud::PanelConfig video_layout = defaults::kVideoLayout;

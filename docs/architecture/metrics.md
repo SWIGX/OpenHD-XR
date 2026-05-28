@@ -10,31 +10,21 @@ The entire flow runs on a dedicated background thread (`Scheduler`).
 Producers and consumers communicate exclusively through lock-free SPSC
 data structures.
 
-## Scope
-
-| In scope                                                          | Out of scope                                          |
-|-------------------------------------------------------------------|-------------------------------------------------------|
-| Per-second log aggregation and per-frame trace histograms         | OS-level instrumentation (perf counters, ETW)         |
-| Frame-trace channel from render thread -> metrics thread          | Tracing / OpenTelemetry export                        |
-| Triple-buffered UI buffer published to the HUD                    | Persistent CSV / JSON metrics dump (designed but absent) |
-| Network rate calculation (mbps, packets/sec)                      | GPU profiler integration                              |
-| HDR histogram-based latency percentiles                           | Adaptive sampling, sample decimation                  |
-
 ## Status
 
-- All subsystems already publish a `MetricsSnapshot` and report through the
-  scheduler. The HUD metrics panel reads from the buffer published by the
-  scheduler.
+- All subsystems publish a `MetricsSnapshot` and report through the
+  scheduler. The HUD metrics panel reads from the buffer the scheduler
+  publishes.
 - MAVLink metrics are limited to UDP-level counters; nothing parses the
   payload yet, so per-message rates do not exist.
-- `stats.csv` / CSV export referenced in the legacy plan is not implemented.
+- There is no persistent metrics export (CSV / JSON); metrics are
+  log-line and on-screen only.
 
 ## Components
 
 ```mermaid
 classDiagram
-    class Scheduler~Mav,Vid,Renderer~ {
-        +Scheduler(...)
+    class Scheduler {
         +start() void
         +stop() void
         -run_loop(stop_token) void
@@ -68,7 +58,7 @@ classDiagram
         +record(ms) void
         +summary() DurationSummary
     }
-    class SampleChannel~Sample,Cap~ {
+    class SampleChannel {
         +publisher() Publisher
         +publish(Sample) bool
         +drain(Sink) size_t
@@ -110,7 +100,7 @@ classDiagram
     Scheduler ..> SampleChannel : drain
     MetricsEngine *-- FrameLatencyAggregator
     FrameLatencyAggregator *-- DurationHistogram : 16
-    SampleChannel +-- Publisher
+    SampleChannel *-- Publisher
     MetricsFormatter ..> UIMetricsBuffer
 ```
 
@@ -192,15 +182,15 @@ sequenceDiagram
             Sch->>Vid: snapshot()
             Sch->>Mav: snapshot()
             Sch->>Ren: snapshot()
-            Sch->>Eng: process(...) -> Snapshot
+            Sch->>Eng: process(...) returns Snapshot
             Sch->>Log: publish(Snapshot)
         end
         alt panel tick due
             Sch->>Vid: snapshot()
             Sch->>Mav: snapshot()
             Sch->>Ren: snapshot()
-            Sch->>Eng: process(...) -> Snapshot
-            Sch->>Sch: shift net_history[], append latest mbps
+            Sch->>Eng: process(...) returns Snapshot
+            Sch->>Sch: shift net_history[], append latest kbps
             Sch->>Fmt: format(UIMetricsBuffer, snapshot, ...)
             Sch->>MP: publish_buffer(UIMetricsBuffer)
         end
@@ -208,9 +198,9 @@ sequenceDiagram
 ```
 
 The scheduler reads atomic counter snapshots through each source's
-`snapshot()` member. Those calls are non-blocking (`load(memory_order_relaxed)`
-on cache-line-isolated atomics) and produce a stable `MetricsSnapshot`
-struct that the scheduler bundles into a `metrics::Snapshot`.
+`snapshot()` member. Those calls are non-blocking relaxed atomic loads
+on cache-line-isolated counters and produce a stable `MetricsSnapshot`
+that the scheduler bundles into a `metrics::Snapshot`.
 
 ### Default intervals
 
@@ -221,18 +211,16 @@ struct that the scheduler bundles into a `metrics::Snapshot`.
 | `drain_interval`                   | 8 ms           | How often the scheduler wakes to pull frame traces.                   |
 | `log_interval`                     | 1000 ms        | Cadence of the once-per-second log line.                              |
 | `metrics_panel_interval`           | 8 ms           | Cadence at which the HUD buffer is republished (~120 Hz).             |
-| `metrics_panel_rate_interval`      | 500 ms         | Minimum interval before per-Mbps/pkts rates change.                   |
+| `metrics_panel_rate_interval`      | 500 ms         | Minimum interval before the per-Kbps / pkts rate readouts change.     |
 | `log_latency_window`               | 5 s            | Sample window for the log line's latency stats.                       |
 | `metrics_panel_latency_window`     | 250 ms         | Sample window for the HUD's latency stats (more responsive).          |
 
-`Gargoyle::run_with_renderer` overrides `log_latency_window` and
-`metrics_panel_latency_window` from `AppConfig` (read from
-`gargoyle.toml`). `log_enabled` and `metrics_panel_enabled` are
-currently hardcoded at the call site: the metrics panel is always
-enabled, and the per-second log line is always on. Exposing
-`log_enabled` through `[metrics] log_enabled` in `gargoyle.toml` is the
-intended way to silence the snapshot log line without touching the
-global spdlog level.
+`Gargoyle::run_with_renderer` populates every `ScheduleConfig` field
+from `AppConfig`; all of them are exposed under `[metrics]` in
+`gargoyle.toml` (see the Configuration section of the
+[architecture overview](README.md)). Notably, `log_enabled = false`
+silences the per-second snapshot line without raising the global spdlog
+level.
 
 ## Frame trace channel
 
@@ -271,10 +259,6 @@ presented-at timestamp.
 ```mermaid
 classDiagram
     class FrameLatencyAggregator {
-        -samples_[1024] RecordedSample
-        -count_, write_index_
-        -latest_seen_
-        -DurationHistogram x 16
         +record(FrameTrace)
         +summary(now, window, drops) FrameLatencySummary
         +sample_at_offset(i) RecordedSample*
@@ -325,37 +309,34 @@ Several distinct concerns push the aggregator toward a wall-clock window
 rather than a fixed sample count:
 
 - **Stall robustness.** If the pipeline stops producing frames, a
-  count-based window never rolls over and freezes the displayed
-  latency at the last good value. A time window correctly reports
-  `samples == 0`, sets `stale = true`, and still carries
-  `latest_trace_age_ms` from `latest_seen_` so the HUD can show
-  "last frame was N ms ago" during the stall.
-- **Rates need wall-clock intervals.** `RateCalculator` produces Mbps
-  and packets-per-second by diffing two `net::MetricsSnapshot`s and
-  dividing by the elapsed time. There is no equivalent in
-  "samples per N frames"; the rate output is only meaningful against
-  a real duration. The latency aggregator using the same notion keeps
-  every metric in the snapshot interval-consistent.
-- **`presented_fps` follows the same rule.** It is computed from
-  `(samples - 1) / (latest_in_window - earliest_in_window)` over the
-  in-window sample span, not from the metrics tick rate or any frame
-  count. The HUD's 250 ms window therefore reports the actual
-  short-term frame delivery rate; the log's 5 s window reports a
-  longer rolling average.
-- **Different consumers can pick different windows over the same
-  data.** The scheduler invokes `summary()` twice per tick when both
-  a log line and a HUD publication are due, with
-  `log_latency_window` and `metrics_panel_latency_window`
+  count-based window never rolls over and freezes the displayed latency
+  at the last good value. A time window correctly reports zero samples
+  and flags the data as stale, while still tracking the age of the most
+  recent trace so the HUD can show "last frame was N ms ago" during the
+  stall.
+- **Rates need wall-clock intervals.** The rate calculator produces
+  Kbps and packets-per-second by diffing two counter snapshots and
+  dividing by the elapsed time. There is no equivalent in "samples per
+  N frames"; the rate is only meaningful against a real duration. Using
+  the same time-based notion for latency keeps every metric in the
+  snapshot interval-consistent.
+- **Presented FPS follows the same rule.** It is derived from the span
+  between the oldest and newest samples in the window, not from the
+  metrics tick rate or any frame count. The HUD's 250 ms window
+  therefore reports the actual short-term frame delivery rate; the log's
+  5 s window reports a longer rolling average.
+- **Different consumers can pick different windows over the same data.**
+  The scheduler summarises twice per tick when both a log line and a HUD
+  publication are due, with the log and panel latency windows
   respectively. The HUD ends up responsive (250 ms default) while the
   log line stays smooth (5 s default), without storing two parallel
   sample rings.
-- **`RateCalculator::minimum_interval` smooths burst noise.** UDP
-  delivery is bursty: a 100 ms quiet period followed by a clump of
-  packets makes a count-based Mbps oscillate between zero and a spike.
-  The HUD's rate calculator uses a 500 ms minimum interval, so it
-  reuses the previous interval's rates when the elapsed time is too
-  short to compute new ones meaningfully. The same fits naturally
-  inside the time-window contract.
+- **A minimum rate interval smooths burst noise.** UDP delivery is
+  bursty: a quiet period followed by a clump of packets makes a
+  short-interval Kbps reading oscillate between zero and a spike. The
+  HUD's rate calculator uses a 500 ms minimum interval, reusing the
+  previous interval's rates when too little time has elapsed to compute
+  new ones meaningfully.
 
 ### HDR histograms
 
@@ -424,7 +405,7 @@ classDiagram
     }
     class NetworkRates {
         +packets_per_second
-        +mbps
+        +kbps
     }
     Snapshot *-- video_MetricsSnapshot
     Snapshot *-- render_MetricsSnapshot
@@ -444,8 +425,8 @@ the scheduler keeps it on the stack for the duration of a tick.
 
 `RateCalculator` ([rate_calculator.h](../../src/metrics/rate_calculator.h))
 turns counter pairs (current bytes/packets versus the previous tick) into
-`NetworkRates` (mbps, packets per second). It holds the previous counter
-sample and timestamp and applies an optional `minimum_interval` so very
+`NetworkRates` (Kbps, packets per second). It holds the previous counter
+sample and timestamp and applies an optional minimum interval so very
 short intervals don't produce noisy rates.
 
 The scheduler runs two independent rate calculators: one for the
@@ -456,44 +437,29 @@ per-second log (`log_rates_`), one for the HUD panel (`metrics_panel_rates_`,
 
 The HUD's render thread reads the metrics panel at the renderer's frame
 rate (90-120 Hz). To avoid any synchronization between the metrics
-thread and the render thread, `MetricsPanelModel` uses a triple-buffer
-exchange:
+thread and the render thread, `MetricsPanelModel`
+([metrics_panel_model.h](../../src/hud/metrics_panel_model.h)) uses a
+triple-buffer of three slots and three roles: one slot is being written,
+one is the latest published ("ready"), and one is free. Publishing fills
+the write slot, atomically promotes it to ready (a single release store),
+and rotates the previously ready slot into the free position. The reader
+does one acquire load of the ready index and reads that slot for the
+frame. There is no lock and no copy on the reader side.
 
-```mermaid
-stateDiagram-v2
-    note left of slot0
-        3 buffer slots: 0, 1, 2
-        Indices: write, ready, free
-    end note
+The roles rotate through the three slots so the writer never touches the
+slot the reader is currently holding:
 
-    slot0 : slot 0 (write)
-    slot1 : slot 1 (ready)
-    slot2 : slot 2 (free)
+| State              | write | ready | free | Reader sees |
+|--------------------|-------|-------|------|-------------|
+| init               | 0     | 1     | 2    | slot 1      |
+| after publish #1   | 2     | 0     | 1    | slot 0      |
+| after publish #2   | 1     | 2     | 0    | slot 2      |
+| after publish #3   | 0     | 1     | 2    | slot 1      |
 
-    [*] --> Init
-    Init --> StateA : init: write=0, ready=1, free=2
-    StateA : Writer fills slot 0
-    StateA --> StateB : publish: exchange ready<-write (ret prev_ready)<br/>write := free, free := prev_ready
-    StateB : Writer fills slot 2<br/>Reader sees slot 0 as ready
-    StateB --> StateC : publish again
-    StateC : Writer fills slot 1<br/>Reader sees slot 2 as ready
-    StateC --> StateA : ...
-```
-
-Implementation in [metrics_panel_model.h](../../src/hud/metrics_panel_model.h):
-
-- `write_idx_` and `ready_idx_` are `std::atomic<int>`.
-- `free_idx_` is plain `int` (only ever touched by the publisher).
-- `publish_buffer` writes the buffer, `exchange`s the new `ready_idx_`
-  (release order), and rotates `write_idx_` to the previously ready
-  slot.
-- `acquire_latest` does an acquire load of `ready_idx_` and returns a
-  pointer to that slot; the renderer holds the pointer only until the
-  next frame, so there is no torn-read risk.
-
-`UIMetricsBuffer` is large (a Snapshot copy plus pre-formatted lines and
-two 100-entry float arrays for the sparkline graphs), so storing three
-copies is the price of avoiding a lock or copy on the render thread.
+A `UIMetricsBuffer` is large (a snapshot copy plus pre-formatted text
+lines and two 100-entry float arrays for the sparkline graphs), so
+storing three copies is the price of avoiding a lock or a copy on the
+render thread.
 
 ## What gets shown vs what gets logged
 
@@ -506,7 +472,7 @@ flowchart LR
     Log --> Spd["spdlog (net / video / metrics loggers)"]
 
     subgraph LogContents["Log line content"]
-        L1["net log: video pkt/s, Mbps, errors,<br/>mavlink pkt/s, Mbps, errors"]
+        L1["net log: video pkt/s, Kbps, errors,<br/>mavlink pkt/s, Kbps, errors"]
         L2["video log: counters per stage,<br/>config state, frame_overwrites"]
         L3["video log (per-frame): latest pipeline timings"]
         L4["metrics log (window): mean / p50 / p95 / p99 / age"]

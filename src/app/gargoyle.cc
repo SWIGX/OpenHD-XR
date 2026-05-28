@@ -59,6 +59,7 @@ int Gargoyle::run_with_renderer() {
   hud::HudConfig const initial_hud{
       .metrics = config_.metrics_layout,
       .video = config_.video_layout,
+      .mavlink_visible = config_.mavlink_visible,
   };
 
   R renderer{frame_traces.publisher(), initial_hud};
@@ -66,9 +67,13 @@ int Gargoyle::run_with_renderer() {
     return 1;
   }
 
-  // temp noise; needs to be wired up with config correctly
   metrics::ScheduleConfig metrics_schedule{};
-  metrics_schedule.metrics_panel_enabled = true;
+  metrics_schedule.log_enabled = config_.metrics_log_enabled;
+  metrics_schedule.metrics_panel_enabled = config_.metrics_panel_enabled;
+  metrics_schedule.drain_interval = config_.metrics_drain_interval;
+  metrics_schedule.log_interval = config_.metrics_log_interval;
+  metrics_schedule.metrics_panel_interval = config_.metrics_panel_interval;
+  metrics_schedule.metrics_panel_rate_interval = config_.metrics_panel_rate_interval;
   metrics_schedule.log_latency_window = config_.metrics_log_latency_window;
   metrics_schedule.metrics_panel_latency_window = config_.metrics_panel_latency_window;
 

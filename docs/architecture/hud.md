@@ -7,16 +7,8 @@ never calls GL or OpenXR directly except through the `HudRenderer`
 wrapper, and that wrapper is the same on both XR and flat backends.
 
 Today the HUD has one live panel (`MetricsPanel`) plus the layout slots
-and visibility flag for future MAVLink-driven panels.
-
-## Scope
-
-| In scope                                                          | Out of scope                                                |
-|-------------------------------------------------------------------|-------------------------------------------------------------|
-| Canvas, panel concept, ASCII font rasterizer                      | True 3D widgets (rendered with proper geometry)             |
-| Metrics panel (text + sparklines + bottleneck bar)                | MAVLink panels (artificial horizon, battery, GPS, ...)      |
-| HUD placement: head-locked vs world-locked composition            | In-VR settings menu (planned but not implemented)           |
-| Lock-free hand-off from metrics scheduler to render thread        | Localized text, font fallback, RTL layout                   |
+and visibility flag for the MAVLink-driven panels that are not yet
+implemented.
 
 ## Status
 
@@ -111,7 +103,7 @@ classDiagram
 
 ```mermaid
 sequenceDiagram
-    participant Loop as run_render_loop (render thread)
+    participant App as run_render_loop (render thread)
     participant MP as MetricsPanelModel
     participant State as HudState
     participant R as Renderer
@@ -123,20 +115,20 @@ sequenceDiagram
     Note over Sched: 8 ms cadence
     Sched->>MP: publish_buffer(UIMetricsBuffer)
 
-    Note over Loop: per render frame
-    Loop->>MP: drain() (no-op today)
-    Loop->>State: build HudState { metrics_panel: &MP }
-    Loop->>R: update_hud(state)
+    Note over App: per render frame
+    App->>MP: drain (no-op today)
+    App->>State: build HudState referencing MP
+    App->>R: update_hud(state)
     R->>Hud: update(state, config)
     Hud->>Canvas: clear()
     alt config.metrics.visible
         Hud->>Panel: render(canvas, region, state)
-        Panel->>MP: acquire_latest() -> UIMetricsBuffer*
+        Panel->>MP: acquire_latest returns UIMetricsBuffer*
         Panel->>Canvas: fill_rect, draw_text, fill_rect (graphs)
     end
     Hud->>Hud: upload_to_gl() if canvas changed
-    Loop->>R: present_frame()
-    Note over R: XR: blit canvas -> XrHudSwapchain image,<br/>build composition layer for HUD<br/>Flat: HudRenderer.draw() over window
+    App->>R: present_frame()
+    Note over R: XR blits the canvas into the HUD swapchain and builds the HUD layer, Flat draws the HUD over the window
 ```
 
 ## HudRenderer
@@ -189,42 +181,19 @@ texture; they receive the canvas and a region by reference.
 
 ## HudPanel concept
 
-```cpp
-template <class P>
-concept HudPanel = requires(P p, Canvas& canvas, PanelRegion const& region,
-                            HudState const& state) {
-    { p.render(canvas, region, state) } noexcept -> std::same_as<void>;
-};
-```
+A panel is a value type satisfying the `HudPanel` concept
+([hud_panel.h](../../src/hud/hud_panel.h)): it exposes a single noexcept
+`render(canvas, region, state)` that draws into its assigned
+`PanelRegion` of the canvas given the current `HudState`. `MetricsPanel`
+checks the constraint with a `static_assert`.
 
-A panel is a value type that knows how to draw into a `PanelRegion` of
-the canvas given the current `HudState`. The constraint is checked via
-`static_assert(HudPanel<MetricsPanel>)` at the bottom of
-[metrics_panel.h](../../src/hud/metrics_panel.h).
-
-`HudState` is constructed once per frame by the application
-([render_loop.h](../../src/app/render_loop.h)):
-
-```cpp
-hud::HudState hud_state{
-    .metrics_panel = &metrics_panel,
-};
-renderer.update_hud(hud_state);
-```
-
-When MAVLink panels land, the natural extension is one additional field
-per data source:
-
-```cpp
-// hud/hud_state.h (future)
-struct HudState {
-    MetricsPanelModel const* metrics_panel = nullptr;
-    mavlink::TelemetryModel const* mavlink = nullptr;
-};
-```
-
-`HudRenderer::run_panels` then asks each enabled panel for its region
-and dispatches. Panels never own the data; they read pointers handed in
+`HudState` is built once per frame by the application
+([render_loop.h](../../src/app/render_loop.h)) and carries non-owning
+pointers to the data each panel reads. Today it holds a pointer to the
+`MetricsPanelModel`; when MAVLink panels land the natural extension is
+one additional pointer (e.g. a `mavlink::TelemetryModel`), with
+`HudRenderer::run_panels` assigning each enabled panel a region and
+dispatching. Panels never own the data; they read the pointers handed in
 through `HudState`.
 
 ## Metrics panel
@@ -392,9 +361,9 @@ that shape or be value types with state. The general pattern:
 
 ## Intended MAVLink panels
 
-The legacy plan describes an artificial horizon, altitude/speed tapes,
-battery, GPS, and RSSI widgets. The HUD layer is structured to make
-these additive:
+The intended telemetry overlay is a set of widgets driven by MAVLink:
+an artificial horizon, altitude/speed tapes, battery, GPS, and RSSI.
+The HUD layer is structured to make these additive:
 
 ```mermaid
 flowchart LR
@@ -404,7 +373,7 @@ flowchart LR
     end
 
     subgraph Render["Render thread"]
-        State["HudState{ ..., mavlink: &TelemetryModel }"]
+        State["HudState carrying<br/>a telemetry pointer"]
         Horizon["ArtificialHorizonPanel"]
         Battery["BatteryPanel"]
         Gps["GpsPanel"]

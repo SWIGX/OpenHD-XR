@@ -6,7 +6,7 @@ namespace gargoyle::metrics {
 
 struct NetworkRates {
   double packets_per_second = 0.0;
-  double mbps = 0.0;
+  double kbps = 0.0;
 };
 
 // Converts two raw counter snapshots into interval rates.
@@ -18,7 +18,7 @@ struct NetworkRates {
     return out;
   }
   out.packets_per_second = static_cast<double>(current.packets - previous.packets) / interval_seconds;
-  out.mbps = static_cast<double>(current.bytes - previous.bytes) * 8.0 / 1'000'000.0 / interval_seconds;
+  out.kbps = static_cast<double>(current.bytes - previous.bytes) * 8.0 / 1'000.0 / interval_seconds;
   return out;
 }
 

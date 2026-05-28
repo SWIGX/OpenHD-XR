@@ -6,7 +6,7 @@
 namespace gargoyle::metrics {
 
 void SnapshotLogger::publish(Snapshot const& snapshot) noexcept {
-  auto const& [packets_per_second, mbps] = snapshot.video_net;
+  auto const& [packets_per_second, kbps] = snapshot.video_net;
   auto const& mavlink_net = snapshot.mavlink_net;
   auto const& video = snapshot.video;
 
@@ -15,14 +15,14 @@ void SnapshotLogger::publish(Snapshot const& snapshot) noexcept {
   auto const metrics_log = base::get_logger("metrics");
 
   SPDLOG_LOGGER_INFO(net_log,
-                     "video={:.0f} pkt/s {:.2f} Mbps state={} errors={} | "
-                     "mavlink={:.0f} pkt/s {:.2f} Mbps state={} errors={}",
+                     "video={:.0f} pkt/s {:.0f} Kbps state={} errors={} | "
+                     "mavlink={:.0f} pkt/s {:.0f} Kbps state={} errors={}",
                      packets_per_second,
-                     mbps,
+                     kbps,
                      net::to_string(video.network.state),
                      video.network.errors,
                      mavlink_net.packets_per_second,
-                     mavlink_net.mbps,
+                     mavlink_net.kbps,
                      net::to_string(snapshot.mavlink_network.state),
                      snapshot.mavlink_network.errors);
 

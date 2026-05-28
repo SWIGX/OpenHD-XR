@@ -210,10 +210,14 @@ void write_default_config(std::filesystem::path const& path) {
       << "[mavlink]\n"
       << "port = 14550\n\n"
       << "[metrics]\n"
+      << "log_enabled = true\n"
+      << "panel_enabled = true\n"
       << "panel_latency_window_ms = 250\n"
       << "log_latency_window_ms = 5000\n\n";
   write_panel(out, "video.xr", defaults::kVideoLayout, false);
-  out << "\n";
+  out << "\n"
+      << "[hud]\n"
+      << "mavlink_visible = false\n\n";
   write_panel(out, "hud.metrics", defaults::kMetricsLayout, true);
   GG_INFO("Created default configuration file at {}", path.string());
 }
@@ -249,18 +253,37 @@ std::expected<AppConfig, std::string> load_config(ParsedCli const& cli, std::str
         settings.mavlink_port = *v;
       }
 
+      if (auto const v = tbl["metrics"]["log_enabled"].value<bool>(); v.has_value()) {
+        settings.metrics_log_enabled = *v;
+      }
+      if (auto const v = tbl["metrics"]["panel_enabled"].value<bool>(); v.has_value()) {
+        settings.metrics_panel_enabled = *v;
+      }
       if (auto const v = parse_positive_ms(tbl["metrics"]["panel_latency_window_ms"]); v.has_value()) {
         settings.metrics_panel_latency_window = *v;
       }
       if (auto const v = parse_positive_ms(tbl["metrics"]["log_latency_window_ms"]); v.has_value()) {
         settings.metrics_log_latency_window = *v;
       }
-
-      if (auto const v = tbl["app"]["windowed"].value<bool>(); v.has_value()) {
-        settings.flatmode = *v;
+      if (auto const v = parse_positive_ms(tbl["metrics"]["drain_interval_ms"]); v.has_value()) {
+        settings.metrics_drain_interval = *v;
       }
+      if (auto const v = parse_positive_ms(tbl["metrics"]["log_interval_ms"]); v.has_value()) {
+        settings.metrics_log_interval = *v;
+      }
+      if (auto const v = parse_positive_ms(tbl["metrics"]["panel_interval_ms"]); v.has_value()) {
+        settings.metrics_panel_interval = *v;
+      }
+      if (auto const v = parse_positive_ms(tbl["metrics"]["panel_rate_interval_ms"]); v.has_value()) {
+        settings.metrics_panel_rate_interval = *v;
+      }
+
       if (auto const v = tbl["app"]["flatmode"].value<bool>(); v.has_value()) {
         settings.flatmode = *v;
+      }
+
+      if (auto const v = tbl["hud"]["mavlink_visible"].value<bool>(); v.has_value()) {
+        settings.mavlink_visible = *v;
       }
 
       parse_panel(tbl["hud"]["metrics"], settings.metrics_layout, true);

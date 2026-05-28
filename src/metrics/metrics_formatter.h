@@ -47,7 +47,7 @@ class MetricsFormatter {
     // 2. Group 2: Network & Link Stats
     std::snprintf(dest.net_line1.data(), dest.net_line1.size(),
                   "VIDEO: %.0f Kbps | IN: %.0f pkt/s",
-                  net.mbps * 1000.0,
+                  net.kbps,
                   net.packets_per_second);
 
     std::snprintf(dest.net_line2.data(),
@@ -58,7 +58,7 @@ class MetricsFormatter {
 
     std::snprintf(dest.net_line3.data(), dest.net_line3.size(),
                   "MAVLINK: %.1f Kbps | IN: %llu | ERR: %llu",
-                  snapshot.mavlink_net.mbps * 1000.0,
+                  snapshot.mavlink_net.kbps,
                   snapshot.mavlink_network.packets,
                   snapshot.mavlink_network.errors);
 

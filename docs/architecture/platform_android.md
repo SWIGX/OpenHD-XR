@@ -116,10 +116,10 @@ sequenceDiagram
     Note over Pump: wait_pop returns
     Pump->>MC: queueInputBuffer(AU bytes)
     MC-->>Pump: output buffer ready (async)
-    Pump->>IR: acquireNextImage -> AHardwareBuffer
-    Pump->>Pump: build DecodedFrame{AhbFrameHandle{buffer, lease}}
+    Pump->>IR: acquireNextImage yields AHardwareBuffer
+    Pump->>Pump: build DecodedFrame with AhbFrameHandle
     Pump->>Render: publish slot
-    Note over Render: take_latest_frame -> AhbFrameHandle
+    Note over Render: take_latest_frame yields AhbFrameHandle
 ```
 
 The Android pump thread is conceptually identical to the FFmpeg pump
@@ -247,10 +247,10 @@ the entire port to land first.
 
 ## Considerations to verify before starting
 
-The items below were raised in earlier design notes but have not been
-checked against current OpenXR / Android documentation or live devices.
-They are listed here so a future contributor can investigate them
-first, before committing to a port plan.
+The items below came out of an early AI-driven investigation of the
+Android/OpenXR stack and have not been checked against current OpenXR /
+Android documentation or live devices. They are listed here so a future
+contributor can investigate them first, before committing to a port plan.
 
 - **`XR_KHR_loader_init_android` may be required before any `xr*` call.**
   The OpenXR Android loader has historically refused to operate until

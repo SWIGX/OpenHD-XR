@@ -7,27 +7,16 @@ session and submits composition layers to a head-mounted display;
 share the same OpenGL 4.6 core rendering core, the same HUD module, and the
 same GPU-interop video texture type.
 
-## Scope
-
-| In scope                                                              | Out of scope                                                |
-|-----------------------------------------------------------------------|-------------------------------------------------------------|
-| `Renderer` concept and the two PC backends                            | D3D11 graphics binding (designed-in fallback, not present)  |
-| Composition layer selection: flat / cylinder / equirect / equirect2   | Stereo / 3D video (source is monoscopic)                    |
-| Sphere geometry math via geometric algebra                            | Foveation, dynamic resolution, MSAA                         |
-| Video texture interop (D3D11<->GL on Windows, DMA-BUF<->EGL on Linux) | XR controller input, settings menu (not implemented)        |
-| GPU timing capture                                                    | Refresh-rate management via `XR_FB_display_refresh_rate`    |
-
 ## Status
 
-- Windows + OpenXR + GL is the only validated path. SteamVR with a Quest 3
-  over Link is the primary test target.
+- Windows + OpenXR + GL is the only validated path. The test setup is a
+  Meta Quest 2 over AirLink on the Meta Horizon / Oculus PC runtime.
 - The Linux DMA-BUF / EGL interop file is written but the Linux build has
   not been compiled or run.
-- A D3D11 sibling binding is mentioned in the legacy plan as a fallback if
-  the GL->D3D shim adds measurable latency. None of that code has been
-  written; the relevant slot is the absence of a `xr_graphics_binding_*`
-  abstraction (the GL binding is inlined into `xr_renderer.cc` and
-  `gl_context_xr_win32.cc`).
+- The OpenXR GL graphics binding is inlined into `xr_renderer.cc` and
+  `gl_context_xr_win32.cc` rather than abstracted behind its own
+  interface; a non-GL binding would currently require touching those
+  files.
 - The geometric-algebra spherical mapping is integrated end to end but
   does not produce a visually correct result yet. See "Geometric algebra"
   below.
@@ -36,24 +25,10 @@ same GPU-interop video texture type.
 
 ## Renderer concept
 
-Both backends satisfy `render::Renderer`
-([renderer.h](../../src/render/renderer.h)):
-
-```cpp
-template <typename R>
-concept Renderer = requires(R r, R const cr, video::DecodedFrame& frame,
-                            hud::HudState const& hs) {
-    { r.initialize() }              -> std::convertible_to<bool>;
-    { r.wait_frame() }              -> std::same_as<bool>;
-    { r.submit_video_frame(frame) } -> std::same_as<void>;
-    { r.update_hud(hs) }            -> std::same_as<void>;
-    { r.present_frame() }           -> std::same_as<void>;
-    { cr.snapshot() }               -> std::same_as<MetricsSnapshot>;
-    { cr.wants_to_quit() }          -> std::convertible_to<bool>;
-    r.shutdown();
-};
-```
-
+Both backends satisfy the compile-time `render::Renderer` concept
+([renderer.h](../../src/render/renderer.h)): a renderer must expose
+`initialize`, `wait_frame`, `submit_video_frame`, `update_hud`,
+`present_frame`, `snapshot`, `wants_to_quit`, and `shutdown`.
 `app::run_render_loop` is templated on this concept and drives the
 lifecycle without knowing which backend is running.
 
@@ -149,26 +124,26 @@ type and the frame source. It contains no graphics code.
 
 ```mermaid
 sequenceDiagram
-    participant Loop as run_render_loop
+    participant App as run_render_loop
     participant R as Renderer
     participant Pipe as VideoPipeline
     participant MP as MetricsPanelModel
 
-    Note over Loop: thread: currently main, designed<br/>to move onto its own jthread
+    Note over App: runs on the main thread today, designed to move onto its own jthread
     loop until renderer.wants_to_quit()
-        Loop->>R: wait_frame()
+        App->>R: wait_frame()
         alt session not running (XR)
-            R-->>Loop: false (sleep briefly, retry)
+            R-->>App: false (sleep briefly, retry)
         else frame allowed
-            R-->>Loop: true
-            Loop->>Pipe: take_latest_frame()
+            R-->>App: true
+            App->>Pipe: take_latest_frame()
             alt frame available
-                Pipe-->>Loop: DecodedFrame
-                Loop->>R: submit_video_frame(frame)
+                Pipe-->>App: DecodedFrame
+                App->>R: submit_video_frame(frame)
             end
-            Loop->>MP: drain() (no-op today)
-            Loop->>R: update_hud({metrics_panel: MP})
-            Loop->>R: present_frame()
+            App->>MP: drain (no-op today)
+            App->>R: update_hud with HudState referencing MP
+            App->>R: present_frame
         end
     end
 ```
@@ -241,7 +216,7 @@ sequenceDiagram
         XR->>Vid: destroy + create(layout)
     end
     XR->>Vid: update(frame, padded_sphere_color)
-    Vid->>Tex: update(frame) (D3D11 -> NV12 -> RGBA copy)
+    Vid->>Tex: update(frame), NV12 to RGBA copy
     Vid->>Vid: acquire image, draw_equirect_rect / draw_rect, release
     Note over XR: stamp render_begin, blt_queued
 
@@ -263,40 +238,24 @@ sequenceDiagram
 ### Composition layer selection
 
 `XrRenderer::Impl::select_layer_type` picks the layer type per panel
-([xr_renderer.cc](../../src/render/xr_renderer.cc)):
+([xr_renderer.cc](../../src/render/xr_renderer.cc)). Each requested type
+falls back to the next available option, so a panel always resolves to
+something the runtime supports:
 
-```mermaid
-stateDiagram-v2
-    [*] --> Requested
-    Requested --> Auto : layer_type == Auto
-    Requested --> ForceEq2 : layer_type == Equirect2
-    Requested --> ForceEq : layer_type == Equirect
-    Requested --> ForceCyl : layer_type == Cylinder
-    Requested --> ForceFlat : layer_type == Flat
+| Requested `layer_type` | Resolves to (first that is available)                                                   |
+|------------------------|-----------------------------------------------------------------------------------------|
+| `auto` (video panel)   | equirect2, then equirect (needs a source FOV), then cylinder, then flat                  |
+| `auto` (metrics panel) | cylinder, then flat (equirect variants never apply to the HUD)                           |
+| `equirect2`            | equirect2, then equirect, then cylinder, then flat                                       |
+| `equirect`             | equirect, then cylinder, then flat                                                       |
+| `cylinder`             | cylinder, then flat                                                                      |
+| `flat`                 | flat                                                                                     |
 
-    Auto --> Equirect2 : video panel,<br/>equirect2 supported,<br/>radius > 0.1
-    Auto --> Equirect : video panel,<br/>has source FOV,<br/>equirect v1 supported
-    Auto --> Cylinder : cylinder supported,<br/>radius > 0.1
-    Auto --> Flat : otherwise
-
-    ForceEq2 --> Equirect2 : if supported
-    ForceEq2 --> Equirect : fallback if v1+FOV ok
-    ForceEq2 --> Cylinder : fallback
-    ForceEq2 --> Flat : last resort
-
-    ForceEq --> Equirect : if supported + FOV
-    ForceEq --> Cylinder : fallback
-    ForceEq --> Flat : last resort
-
-    ForceCyl --> Cylinder : if supported
-    ForceCyl --> Flat : fallback
-
-    ForceFlat --> Flat
-```
-
-The metrics HUD panel additionally collapses any spherical request into
-`Auto`: HUD UI is small, head-locked, and benefits from neither
-equirect2 nor equirect, so the panel ends up on a cylinder or flat
+The curved options (equirect2 / equirect / cylinder) additionally
+require their OpenXR extension to be present and the panel's curvature
+radius to exceed a small threshold; otherwise the panel drops to the
+next row. The metrics HUD panel collapses any spherical request into
+`auto`, since a small head-locked panel gains nothing from an equirect
 layer.
 
 Layer builders are in [xr_layers.cc](../../src/render/xr_layers.cc):
@@ -308,18 +267,16 @@ Layer builders are in [xr_layers.cc](../../src/render/xr_layers.cc):
 | `build_equirect2_layer`        | `XrCompositionLayerEquirect2KHR`          | Finite spherical patch; takes explicit horizontal+vertical FOV. |
 | `build_equirect_v1_layer`      | `XrCompositionLayerEquirectKHR`           | Backing-textured fallback; needs padded swapchain.              |
 
-The XR composition path always builds one of these per visible panel
-(video, metrics) and submits them as the second/third layer after the
-mandatory projection layer.
+The XR composition path builds one of these per visible panel (video,
+metrics) and submits them on top of the background projection layer.
 
-### Why a projection layer at all
+### Background projection layer
 
-`xrEndFrame` requires at least one composition layer per submitted
-frame, and many runtimes refuse to composit only quad/cylinder layers
-without a projection backing. `XrRenderer` always allocates per-view
-swapchains and submits a projection layer that clears to a dark blue
-background; the video and HUD ride on top as quad/cylinder/equirect
-layers in front of it.
+`XrRenderer` allocates per-eye projection swapchains and submits a
+projection layer cleared to a solid dark background, with the video and
+HUD composited on top as quad / cylinder / equirect layers. The
+projection layer gives the floating panels a consistent backdrop instead
+of leaving whatever was behind them visible.
 
 ## Flat backend
 
@@ -345,26 +302,14 @@ except XR-specific layer behavior and controller input.
 
 ## Video texture and submit path
 
-The `VideoTexture` concept abstracts over the GPU interop step. The
-concept lives in [video_texture.h](../../src/render/interop/video_texture.h):
-
-```cpp
-template <typename T>
-concept VideoTexture = requires(T t, video::DecodedFrame& frame) {
-    { t.initialize() }      -> std::same_as<bool>;
-    { t.update(frame) }     -> std::same_as<bool>;
-    { t.lock() }            -> std::same_as<bool>;
-    { t.unlock() }          -> std::same_as<void>;
-    { t.texture_id() }      -> std::same_as<std::uint32_t>;
-    { t.texture_target() }  -> std::same_as<std::uint32_t>;
-    { t.flip_y() }          -> std::same_as<bool>;
-    { t.width() }           -> std::same_as<int>;
-    { t.height() }          -> std::same_as<int>;
-    t.shutdown();
-};
-```
-
-`SelectedVideoTexture` is chosen at compile time:
+The `VideoTexture` concept
+([video_texture.h](../../src/render/interop/video_texture.h)) abstracts
+over the GPU interop step. An implementation binds a decoded frame's
+hardware handle to a GL texture and exposes the texture id, its target
+(2D vs external), an orientation flag (`flip_y`), the dimensions, and
+`lock`/`unlock` hooks that bracket the GL draw on platforms that need
+explicit synchronization. `SelectedVideoTexture` is chosen at compile
+time:
 
 - **Windows**: `D3D11GlInteropTexture`
   ([d3d11_gl_interop_texture.h](../../src/render/interop/d3d11_gl_interop_texture.h)).
@@ -435,12 +380,10 @@ source texture without any padding and the renderer hands it through
 ## HUD swapchain
 
 The XR backend keeps the HUD on its own composition layer rather than
-drawing it into each per-eye projection. The advantages are runtime
-sampling (HUD text stays crisp regardless of headset resolution) and
-zero per-eye work for the HUD itself.
-
-`XrHudSwapchain` ([xr_hud_swapchain.h](../../src/render/xr_hud_swapchain.h))
-owns:
+drawing it into each per-eye projection; [hud.md](hud.md) covers why and
+the per-frame flow. On the XR side that layer is backed by
+`XrHudSwapchain` ([xr_hud_swapchain.h](../../src/render/xr_hud_swapchain.h)),
+which owns:
 
 - An `XrSwapchain` sized to the HUD canvas (default 1024x512).
 - One GL FBO per swapchain image.
@@ -486,17 +429,12 @@ algebra just keeps the construction explicit:
   the seed for a future projection that maps source UVs onto the
   spherical patch.
 
-The bridge between GA and OpenXR is one helper line in
-[ga_geometry.h](../../src/render/ga_geometry.h):
-
-```cpp
-[[nodiscard]] XrQuaternionf to_quaternion() const noexcept {
-    return XrQuaternionf{-b23, -b31, -b12, s};
-}
-```
-
-The sign flips reflect that GA rotors and quaternions act on vectors
-with the opposite "side" convention (`R v reverse(R)` vs `q v q*`).
+The bridge between GA and OpenXR is a single `Rotor3::to_quaternion`
+helper in [ga_geometry.h](../../src/render/ga_geometry.h) that maps the
+rotor's scalar and bivector components onto an `XrQuaternionf` with the
+bivector signs flipped, reflecting that GA rotors and quaternions act on
+vectors with the opposite "side" convention (`R v reverse(R)` versus
+`q v q*`).
 
 ### Why it does not work correctly yet
 

@@ -99,11 +99,9 @@ cleaning up:
    is mutex-protected; the cost is small but constant and non-zero. A
    thread-local cache, or a `static spdlog::logger*` resolved once per
    TU, would remove it.
-4. **No per-subsystem disable.** Every named logger uses the same
-   global level set by `base::log_init`. There is no way to silence
-   one subsystem (for example the per-second metrics snapshot line)
-   without raising the global level. The metrics layer has a
-   `ScheduleConfig::log_enabled` flag for exactly this case, but the
-   flag is currently hardcoded `true` in `Gargoyle::run_with_renderer`
-   and not exposed in `gargoyle.toml`. Surfacing it as
-   `[metrics] log_enabled = false` is the simplest first step.
+4. **No general per-subsystem disable.** Every named logger uses the
+   same global level set by `base::log_init`; there is no per-subsystem
+   level. The one exception is the metrics layer's per-second snapshot
+   line, which has a dedicated `[metrics] log_enabled` toggle. A general
+   mechanism (per-subsystem levels, or a compile-time filter) is still
+   missing.

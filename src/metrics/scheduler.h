@@ -164,7 +164,7 @@ class Scheduler {
         for (std::size_t idx = 1; idx < kNetworkHistoryCapacity; ++idx) {
           net_history_[idx - 1] = net_history_[idx];
         }
-        net_history_[kNetworkHistoryCapacity - 1] = static_cast<float>(processed_snapshot.video_net.mbps * 1000.0);
+        net_history_[kNetworkHistoryCapacity - 1] = static_cast<float>(processed_snapshot.video_net.kbps);
         last_net_history_update_ = now;
       }
 

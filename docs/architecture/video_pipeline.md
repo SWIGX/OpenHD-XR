@@ -9,16 +9,6 @@ This document covers the design of that chain: the templates that wire it
 together, the threading model, and the rules that govern how frames travel
 from a UDP packet to a GPU texture handle.
 
-## Scope
-
-| In scope                                                                | Out of scope                            |
-|-------------------------------------------------------------------------|-----------------------------------------|
-| UDP ingest (`net::UdpReceiver`)                                         | MAVLink parsing (today: bound, no-op)   |
-| H.264 RTP depayload per RFC 6184                                        | H.265 RTP depayload (stub, not wired)   |
-| Hardware decode via FFmpeg (d3d11va on Windows, vaapi on Linux)         | MediaCodec backend for Android          |
-| Drop-to-newest frame slot pool                                          | Audio pipeline (separate skeleton)      |
-| Per-frame trace timestamps used by [metrics.md](metrics.md)             | Reordering / jitter buffers             |
-
 ## Status
 
 - The H.264 path is the only codec wired to a real depayloader. `--video-codec h265`
@@ -35,7 +25,7 @@ from a UDP packet to a GPU texture handle.
 
 ```mermaid
 classDiagram
-    class VideoPipeline~D,Depay~ {
+    class VideoPipeline {
         +VideoPipeline(Codec)
         +start(port) bool
         +stop() void
@@ -171,12 +161,18 @@ Key properties of this path:
   underlying storage thus travels from the depayloader through FFmpeg
   back to the pool without copies.
 - A sequence-number gap drops any in-progress fragment and resyncs on the
-  next clean access-unit boundary. The pipeline does not jitter-buffer
-  packets; OpenHD provides ordered delivery via FEC, and a missing IDR
-  resyncs the decoder on the next keyframe.
-- The decoder is lazily configured: SPS+PPS are repeated in-band by
-  OpenHD's encoder, so the first call to `decoder.configure()` happens
-  the first time `DecoderConfig::is_complete()` is true.
+  next clean access-unit boundary. The pipeline deliberately does not
+  jitter-buffer packets; it accepts loss and re-syncs the decoder on the
+  next keyframe.
+- The decoder is configured lazily: the first `decoder.configure()` call
+  happens the moment `DecoderConfig::is_complete()` is true, i.e. once an
+  SPS and PPS have been seen in the stream.
+
+> The "no jitter buffer" and "re-sync on the next keyframe" choices
+> assume the OpenHD link delivers packets in order (via FEC) and repeats
+> SPS/PPS in-band frequently. That assumption came from an early
+> AI-driven investigation of OpenHD, not from this codebase; it should be
+> confirmed against a live ground station.
 
 ## Access unit storage
 
@@ -269,7 +265,7 @@ stateDiagram-v2
     Writing --> Ready : pump publishes slot_index to SpscRing
     Ready --> Held : render drains, picks newest
     Ready --> Free : render skipped this slot to reach a newer one
-    Held --> Free : last FrameLease shared_ptr ref drops -> pool.release
+    Held --> Free : last FrameLease ref drops, slot returned to pool
 ```
 
 A slot in the `Held` state contributes back-pressure to the decoder pump
@@ -358,24 +354,11 @@ condition that triggers it.
 | Renderer submit | `XrRenderer::submit_video_frame` / `FlatRenderer::submit_video_frame` | `texture_update_failures`        | GPU interop import or per-frame blit failed.                                           |
 | Frame trace     | Renderer publishing to `metrics::SampleChannel`               | `dropped_samples` (channel-owned)        | `FrameTrace` channel ring was full.                                                    |
 
-Two drop points additionally enforce the **drop-to-newest** invariant
-that defines the pipeline. They are not error conditions; they are how
-the system guarantees the renderer sees the most recent decoded frame:
-
-- The decoder pump increments `frame_overwrites` when it must skip a
-  fresh decode result because the previous one is still held by the
-  renderer. The newer frame is discarded; the renderer keeps the one
-  it has and will move forward on the next take.
-- The renderer's `take_latest_frame` drains the ready ring all the way
-  to the newest slot. Any slot it skipped past on the way is released
-  back into the pool immediately. These slot releases are not counted
-  as drops; the slot's previous content was never going to be
-  displayed.
-
-The two combine to keep the pipeline state-stable under pressure: the
-decoder never blocks waiting for the renderer to catch up, and the
-renderer never displays a frame older than the newest one currently
-available.
+`frame_overwrites` is the exception in the table: it is not a failure
+but the drop-to-newest policy described under "Decode path" above,
+counted here only because the metrics layer reports it. The skipped-slot
+releases during `take_latest_frame` are likewise normal and not counted
+as drops.
 
 ## Trace timestamps
 
